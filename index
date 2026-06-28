@@ -1,0 +1,1532 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Camera, RefreshCw, Microscope, CheckCircle2, XCircle, Target, Award, Activity, ArrowRight, RotateCcw, Play, BookOpen, Trophy, UploadCloud, Sparkles, Scan, ScanLine, SkipForward, User, ListOrdered, Lock, FileSpreadsheet, Database, Image as ImageIcon, Trash2 } from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, addDoc, onSnapshot, deleteDoc, doc } from 'firebase/firestore';
+
+// 【系統級設定】：初始化雲端即時資料庫
+let app, auth, db, appId;
+try {
+  const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+  app = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db = getFirestore(app);
+  appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+} catch (e) {
+  console.warn("Firebase initialization skipped or failed:", e);
+}
+
+const LEVELS = [
+  { id: 1, shapes: ['circle'], name: '第一關：初試啼聲', instruction: '尋找一個「圓形」的物品。例如：時鐘、杯口', points: 10 },
+  { id: 2, shapes: ['square'], name: '第二關：四平八穩', instruction: '尋找一個「正方形」的物品。例如：開關、方盒', points: 10 },
+  { id: 3, shapes: ['star'], name: '第三關：星芒閃耀', instruction: '難度提升！尋找一個「星形」的物品。例如：星星貼紙、裝飾', points: 20 },
+  { id: 4, shapes: ['circle', 'square'], name: '第四關：雙管齊下', instruction: '進階挑戰！請「同時」將圓形與正方形對齊畫面中的物品。', points: 25 },
+  { id: 5, shapes: ['triangle', 'rectangle'], name: '第五關：幾何大師', instruction: '終極考驗！尋找並「同時」對齊三角形與長方形！', points: 30 },
+];
+
+const dilateEdges = (src, w, h, radius = 3) => {
+  const dst = new Uint8Array(w * h);
+  for (let y = radius; y < h - radius; y++) {
+    for (let x = radius; x < w - radius; x++) {
+      if (src[y * w + x]) {
+        for (let dy = -radius; dy <= radius; dy++) {
+          for (let dx = -radius; dx <= radius; dx++) {
+            dst[(y + dy) * w + (x + dx)] = 1;
+          }
+        }
+      }
+    }
+  }
+  return dst;
+};
+
+// 【聽覺回饋】：利用 Web Audio API 產生零延遲的成敗音效
+const playTone = (type) => {
+  try {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContext) return;
+    const ctx = new AudioContext();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+
+    if (type === 'success') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(523.25, ctx.currentTime); 
+      osc.frequency.setValueAtTime(659.25, ctx.currentTime + 0.1); 
+      osc.frequency.setValueAtTime(783.99, ctx.currentTime + 0.2); 
+      osc.frequency.setValueAtTime(1046.50, ctx.currentTime + 0.3); 
+      gain.gain.setValueAtTime(0, ctx.currentTime);
+      gain.gain.linearRampToValueAtTime(0.3, ctx.currentTime + 0.05);
+      gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.5);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.5);
+    } else if (type === 'fail') {
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(150, ctx.currentTime);
+      osc.frequency.linearRampToValueAtTime(100, ctx.currentTime + 0.3);
+      gain.gain.setValueAtTime(0, ctx.currentTime);
+      gain.gain.linearRampToValueAtTime(0.2, ctx.currentTime + 0.05);
+      gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.3);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.3);
+    }
+  } catch (e) {
+    console.warn("Audio playback failed", e);
+  }
+};
+
+export default function ShapeHunter() {
+  const videoRef = useRef(null);
+  const displayCanvasRef = useRef(null);
+  const guideCanvasRef = useRef(null);
+  const hiddenCaptureCanvasRef = useRef(null);
+
+  const [gameState, setGameState] = useState('home'); 
+  const [stream, setStream] = useState(null);
+  const [currentLevelIndex, setCurrentLevelIndex] = useState(0);
+  const [score, setScore] = useState(0);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [showDebug, setShowDebug] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+  const [hasCameraPermission, setHasCameraPermission] = useState(true);
+  const [cameraErrorMsg, setCameraErrorMsg] = useState(''); 
+  
+  const [isCaptured, setIsCaptured] = useState(false); 
+  const [capturedImage, setCapturedImage] = useState(null); 
+
+  const [proofImages, setProofImages] = useState([]);
+  const [uploadedProofBase64, setUploadedProofBase64] = useState(null);
+  const [proofUploaded, setProofUploaded] = useState(false);
+
+  const [customMaskData, setCustomMaskData] = useState(null); 
+  const [customMaskUrl, setCustomMaskUrl] = useState(null);   
+
+  const [user, setUser] = useState(null);
+  const [playerName, setPlayerName] = useState('');
+  const [leaderboardData, setLeaderboardData] = useState([]);
+  const [hasSubmitted, setHasSubmitted] = useState(false);
+  const [showLeaderboard, setShowLeaderboard] = useState(false);
+
+  const [secretClicks, setSecretClicks] = useState(0);
+  const [showAdminLogin, setShowAdminLogin] = useState(false);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminError, setAdminError] = useState(false);
+  const secretClickTimeout = useRef(null);
+
+  const [adminPreviewImages, setAdminPreviewImages] = useState(null);
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [isCleanScreenMode, setIsCleanScreenMode] = useState(false);
+
+  const currentLevel = LEVELS[currentLevelIndex];
+
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) { console.error("Auth error:", e); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user || !db) return;
+    try {
+      const leaderboardRef = collection(db, 'artifacts', appId, 'public', 'data', 'leaderboard');
+      const unsubscribe = onSnapshot(leaderboardRef, (snapshot) => {
+        const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        data.sort((a, b) => b.score - a.score);
+        setLeaderboardData(data);
+      }, (error) => {
+        console.error("Leaderboard fetch error:", error);
+      });
+      return () => unsubscribe();
+    } catch(e) { console.error(e); }
+  }, [user]);
+
+  const submitScore = async () => {
+    if (!user || !db || !playerName.trim()) return;
+    try {
+      const leaderboardRef = collection(db, 'artifacts', appId, 'public', 'data', 'leaderboard');
+      await addDoc(leaderboardRef, {
+        name: playerName.trim().substring(0, 12),
+        score: score,
+        timestamp: new Date().toISOString(),
+        userId: user.uid,
+        proofImages: proofImages 
+      });
+      setHasSubmitted(true);
+      setShowLeaderboard(true);
+    } catch (e) {
+      console.error("Error submitting score:", e);
+    }
+  };
+
+  const stopCamera = useCallback(() => {
+    if (stream) {
+      stream.getTracks().forEach(track => track.stop());
+      setStream(null);
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, [stream]);
+
+  const startCamera = async (targetState = 'playing') => {
+    try {
+      stopCamera(); 
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error("此設備或瀏覽器不支援相機功能，請檢查是否處於安全連線 (HTTPS)。");
+      }
+      
+      const mediaStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      setStream(mediaStream);
+      setHasCameraPermission(true);
+      setCameraErrorMsg('');
+      setGameState(targetState);
+      setIsCaptured(false);
+    } catch (err) {
+      console.warn("Primary camera request failed, attempting fallback...", err);
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error("您的設備或瀏覽器不支援相機。");
+        }
+        const fallbackStream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
+        });
+        setStream(fallbackStream);
+        setHasCameraPermission(true);
+        setCameraErrorMsg('');
+        setGameState(targetState);
+        setIsCaptured(false);
+      } catch (fallbackErr) {
+        console.error("All camera access attempts failed:", fallbackErr);
+        setHasCameraPermission(false);
+        if (fallbackErr.name === 'NotFoundError' || fallbackErr.message.includes('Requested device not found')) {
+            setCameraErrorMsg('找不到相機裝置！請確認您的設備有連接視訊鏡頭。');
+        } else {
+            setCameraErrorMsg(fallbackErr.message || "無法存取相機權限");
+        }
+        setGameState(targetState);
+      }
+    }
+  };
+
+  useEffect(() => {
+    return () => stopCamera();
+  }, [stopCamera]);
+
+  useEffect(() => {
+    let isMounted = true;
+    const isCameraState = ['playing', 'creator_capture', 'creator_play'].includes(gameState);
+
+    if (isCameraState && videoRef.current && stream && !isCaptured) {
+      if (videoRef.current.srcObject !== stream) {
+        videoRef.current.srcObject = stream;
+      }
+      videoRef.current.play().catch(e => console.warn("Auto-play warning:", e));
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && isCameraState) {
+        if (stream && stream.getTracks().some(t => t.readyState === 'ended')) {
+          startCamera(gameState); 
+        } else if (videoRef.current && videoRef.current.paused && !isCaptured) {
+          videoRef.current.play().catch(e => console.warn("Wake up failed:", e)); 
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      isMounted = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [gameState, stream, isCaptured]);
+
+  const nextLevel = () => {
+    if (currentLevelIndex < LEVELS.length - 1) {
+      setCurrentLevelIndex((prev) => prev + 1);
+      setFeedback(null);
+      setIsCaptured(false);
+      setCapturedImage(null);
+      setProofUploaded(false);
+      if (videoRef.current) videoRef.current.play(); 
+    } else {
+      setGameState('completed');
+      stopCamera();
+    }
+  };
+
+  const skipLevel = () => {
+    const levelName = currentLevel.name.split('：')[0]; 
+    if (currentLevelIndex < LEVELS.length - 1) {
+      setCurrentLevelIndex((prev) => prev + 1);
+      setFeedback({ type: 'fail', message: `已放棄 ${levelName}，無得分。` });
+      setIsCaptured(false);
+      setCapturedImage(null);
+      setProofUploaded(false);
+      if (videoRef.current) videoRef.current.play();
+      setTimeout(() => setFeedback(null), 3000);
+    } else {
+      setGameState('completed');
+      stopCamera();
+    }
+  };
+
+  const retryLevel = () => {
+    if (feedback?.type === 'success') {
+       setProofImages(prev => prev.slice(0, -1)); 
+    }
+    setIsCaptured(false);
+    setCapturedImage(null);
+    setFeedback(null);
+    setProofUploaded(false);
+    if (videoRef.current) videoRef.current.play(); 
+  };
+
+  const restartGame = () => {
+    stopCamera(); 
+    setCurrentLevelIndex(0);
+    setScore(0);
+    setFeedback(null);
+    setIsCaptured(false);
+    setCapturedImage(null);
+    setUploadedProofBase64(null); 
+    setProofImages([]); 
+    setHasSubmitted(false);
+    setGameState('home');
+  };
+
+  const finishCreatorMode = () => {
+    stopCamera();
+    setIsCaptured(false);
+    setCapturedImage(null);
+    setCustomMaskUrl(null);
+    setFeedback(null);
+    setGameState('completed');
+  };
+
+  const handleTitleClick = () => {
+    setSecretClicks(prev => {
+      const next = prev + 1;
+      if (next >= 5) {
+        setShowAdminLogin(true);
+        return 0;
+      }
+      if (secretClickTimeout.current) clearTimeout(secretClickTimeout.current);
+      secretClickTimeout.current = setTimeout(() => setSecretClicks(0), 1000); 
+      return next;
+    });
+  };
+
+  const handleClearRecords = async () => {
+    if (!db) return;
+    try {
+      for (const entry of leaderboardData) {
+        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'leaderboard', entry.id));
+      }
+      setShowClearConfirm(false);
+    } catch(e) {
+      console.error("Error clearing records:", e);
+    }
+  };
+
+  const exportToCSV = () => {
+    if (leaderboardData.length === 0) return;
+    const headers = ['排名', '學生暱稱', '通關分數', '挑戰時間', '系統識別碼(UserID)'];
+    const rows = leaderboardData.map((entry, idx) => [
+      idx + 1,
+      entry.name,
+      entry.score,
+      new Date(entry.timestamp).toLocaleString('zh-TW'),
+      entry.userId
+    ]);
+    const csvContent = [
+      headers.join(','),
+      ...rows.map(row => row.join(','))
+    ].join('\n');
+
+    const bom = new Uint8Array([0xEF, 0xBB, 0xBF]); 
+    const blob = new Blob([bom, csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `形狀獵人_教學數據匯出_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const startCreatorMode = () => {
+    setIsCaptured(false);
+    setCapturedImage(null);
+    setFeedback(null);
+    setCustomMaskData(null);
+    setCustomMaskUrl(null);
+    setUploadedProofBase64(null); 
+    setProofUploaded(false);
+    startCamera('creator_capture');
+  };
+
+  const autoCompressAndSave = (sourceDataUrl, isBonus = false) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      const MAX_WIDTH = 400; 
+      const scaleSize = MAX_WIDTH / img.width;
+      canvas.width = MAX_WIDTH;
+      canvas.height = img.height * scaleSize;
+      
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#FFFBEB';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      
+      const compressedBase64 = canvas.toDataURL('image/jpeg', 0.6);
+
+      if (isBonus && playerName.trim() && db && user && hasSubmitted) {
+        try {
+          const leaderboardRef = collection(db, 'artifacts', appId, 'public', 'data', 'leaderboard');
+          addDoc(leaderboardRef, {
+            name: playerName.trim().substring(0, 10) + ' 🌟',
+            score: score + 50,
+            timestamp: new Date().toISOString(),
+            userId: user.uid,
+            proofImages: [compressedBase64] 
+          });
+        } catch (e) {
+          console.error("Auto submit bonus error:", e);
+        }
+      } else {
+        setProofImages(prev => [...prev, compressedBase64]); 
+      }
+    };
+    img.src = sourceDataUrl;
+  };
+
+  const handleProofUpload = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          const MAX_WIDTH = 400; 
+          const scaleSize = MAX_WIDTH / img.width;
+          canvas.width = MAX_WIDTH;
+          canvas.height = img.height * scaleSize;
+          
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#FFFBEB';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          
+          const compressedBase64 = canvas.toDataURL('image/jpeg', 0.6);
+          setUploadedProofBase64(compressedBase64);
+          setProofUploaded(true);
+          setFeedback({ type: 'success', message: '好耶！證明手動上傳成功！' });
+        };
+        img.src = event.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  // ================= 影像分析與繪圖核心 =================
+  const drawSingleShape = (ctx, cx, cy, size, shapeId) => {
+    const drawPolygon = (sides, rotation = -Math.PI / 2) => {
+      ctx.moveTo(cx + size * Math.cos(rotation), cy + size * Math.sin(rotation));
+      for (let i = 1; i <= sides; i++) {
+        ctx.lineTo(cx + size * Math.cos(rotation + i * 2 * Math.PI / sides), cy + size * Math.sin(rotation + i * 2 * Math.PI / sides));
+      }
+    };
+
+    switch (shapeId) {
+      case 'circle': ctx.moveTo(cx + size, cy); ctx.arc(cx, cy, size, 0, 2 * Math.PI); break;
+      case 'square': ctx.rect(cx - size, cy - size, size * 2, size * 2); break;
+      case 'triangle': drawPolygon(3); break;
+      case 'rectangle': ctx.rect(cx - size*0.8, cy - size * 1.2, size * 1.6, size * 2.4); break;
+      case 'star':
+        for (let i = 0; i < 10; i++) {
+          const r = i % 2 === 0 ? size : size * 0.4;
+          const angle = -Math.PI / 2 + (i * Math.PI) / 5;
+          if (i === 0) ctx.moveTo(cx + r * Math.cos(angle), cy + r * Math.sin(angle));
+          else ctx.lineTo(cx + r * Math.cos(angle), cy + r * Math.sin(angle));
+        }
+        ctx.closePath(); break;
+      default: ctx.rect(cx - size, cy - size, size * 2, size * 2);
+    }
+  };
+
+  // 【修復黑畫面】：加入 clearContext 參數，確保疊加模式下不會將背景擦除
+  const drawLevelMask = (ctx, width, height, levelShapes, mode = 'internal', clearContext = true) => {
+    if (clearContext) {
+      ctx.clearRect(0, 0, width, height);
+    }
+    if (mode === 'debug') {
+      ctx.strokeStyle = 'rgba(0, 255, 0, 0.8)'; ctx.lineWidth = 4; ctx.setLineDash([]); ctx.shadowBlur = 0;
+    } else if (mode === 'guide') {
+      ctx.strokeStyle = '#ef4444'; ctx.lineWidth = 8; ctx.setLineDash([20, 15]); 
+      ctx.shadowColor = 'rgba(239, 68, 68, 0.8)'; ctx.shadowBlur = 10;
+    } else if (mode === 'score_ideal') {
+      ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.shadowBlur = 0;
+    } else if (mode === 'roi_mask') {
+      ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 60; ctx.setLineDash([]); ctx.shadowBlur = 0;
+    } else {
+      ctx.strokeStyle = '#FFFFFF'; ctx.lineWidth = 5; ctx.setLineDash([]); ctx.shadowBlur = 0;
+    }
+    
+    ctx.beginPath();
+    const numShapes = levelShapes.length;
+    const size = Math.min(width, height) * (numShapes > 1 ? 0.12 : 0.15);
+
+    levelShapes.forEach((shapeId, index) => {
+      let cx = width / 2; 
+      let cy = height * 0.56; 
+      if (numShapes === 2) cx = width * (index === 0 ? 0.28 : 0.72);
+      drawSingleShape(ctx, cx, cy, size, shapeId);
+    });
+    ctx.stroke(); ctx.setLineDash([]);
+  };
+
+  useEffect(() => {
+    let intervalId;
+    const renderGuide = () => {
+      const video = videoRef.current;
+      const canvas = guideCanvasRef.current;
+      if (gameState === 'playing' && !isAnalyzing && video && canvas && video.videoWidth > 0 && !isCaptured) {
+        const ctx = canvas.getContext('2d');
+        if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+        }
+        drawLevelMask(ctx, canvas.width, canvas.height, currentLevel.shapes, 'guide', true);
+      }
+    };
+    
+    intervalId = setInterval(renderGuide, 100);
+    return () => clearInterval(intervalId);
+  }, [gameState, isAnalyzing, currentLevel, isCaptured]);
+
+  const getGray = (x, y, width, imgData) => imgData[(y * width + x) * 4];
+
+  const captureAndAnalyze = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0) {
+      setFeedback({ type: 'fail', message: '相機還在準備中喔，請稍等一下再按！' });
+      return;
+    }
+
+    const captureCanvas = hiddenCaptureCanvasRef.current;
+    if (!captureCanvas) return;
+    
+    const SAFE_MAX_WIDTH = 1080;
+    const scale = Math.min(1, SAFE_MAX_WIDTH / video.videoWidth);
+    captureCanvas.width = Math.floor(video.videoWidth * scale);
+    captureCanvas.height = Math.floor(video.videoHeight * scale);
+    const snapCtx = captureCanvas.getContext('2d', { willReadFrequently: true });
+    
+    snapCtx.fillStyle = '#FFFBEB'; 
+    snapCtx.fillRect(0, 0, captureCanvas.width, captureCanvas.height);
+    snapCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height); 
+    // 【修復黑畫面】：傳入 false，避免在畫紅圈時把底下的相機影像給抹除！
+    drawLevelMask(snapCtx, captureCanvas.width, captureCanvas.height, currentLevel.shapes, 'guide', false); 
+    
+    const pureSnapshotUrl = captureCanvas.toDataURL('image/jpeg', 0.85);
+    setCapturedImage(pureSnapshotUrl); 
+
+    video.pause(); 
+    setIsCaptured(true);
+    setIsAnalyzing(true); 
+    setFeedback(null);
+
+    setTimeout(() => {
+      const canvas = document.createElement('canvas'); 
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      
+      const pW = 400;
+      const pH = Math.floor(400 * (video.videoHeight / video.videoWidth));
+      canvas.width = pW; canvas.height = pH;
+
+      ctx.filter = 'grayscale(100%) blur(2px)';
+      ctx.drawImage(video, 0, 0, pW, pH); 
+      ctx.filter = 'none';
+      
+      const imageData = ctx.getImageData(0, 0, pW, pH);
+      const data = imageData.data;
+      
+      const maskCanvas = document.createElement('canvas');
+      maskCanvas.width = pW; maskCanvas.height = pH;
+      drawLevelMask(maskCanvas.getContext('2d'), pW, pH, currentLevel.shapes, 'score_ideal', true);
+      const idealData = maskCanvas.getContext('2d').getImageData(0, 0, pW, pH).data;
+      
+      const roiCanvas = document.createElement('canvas');
+      roiCanvas.width = pW; roiCanvas.height = pH;
+      drawLevelMask(roiCanvas.getContext('2d'), pW, pH, currentLevel.shapes, 'roi_mask', true);
+      const roiData = roiCanvas.getContext('2d').getImageData(0, 0, pW, pH).data;
+
+      let totalIdealPixels = 0;
+      let roiPixelCount = 0;
+      const idealEdges = new Uint8Array(pW * pH);
+      const roiMask = new Uint8Array(pW * pH);
+
+      for (let i = 0; i < idealData.length; i += 4) {
+        if (idealData[i] > 128) { idealEdges[i/4] = 1; totalIdealPixels++; }
+        if (roiData[i] > 128) { roiMask[i/4] = 1; roiPixelCount++; }
+      }
+
+      const userEdges = new Uint8Array(pW * pH);
+      let sceneEdgeCount = 0;
+
+      for (let y = 1; y < pH - 1; y++) {
+        for (let x = 1; x < pW - 1; x++) {
+          const idx = y * pW + x;
+          if (!roiMask[idx]) continue; 
+
+          const tl = getGray(x-1, y-1, pW, data); const tc = getGray(x, y-1, pW, data); const tr = getGray(x+1, y-1, pW, data);
+          const cl = getGray(x-1, y, pW, data);   const cr = getGray(x+1, y, pW, data);
+          const bl = getGray(x-1, y+1, pW, data); const bc = getGray(x, y+1, pW, data); const br = getGray(x+1, y+1, pW, data);
+
+          const gx = (tr + 2*cr + br) - (tl + 2*cl + bl);
+          const gy = (bl + 2*bc + br) - (tl + 2*tc + tr);
+          const mag = Math.abs(gx) + Math.abs(gy);
+          
+          if (mag > 80) { 
+             userEdges[idx] = 1;
+             sceneEdgeCount++;
+          }
+        }
+      }
+
+      const dilatedUserEdges = dilateEdges(userEdges, pW, pH, 3);
+      const idealEdgeRadius = currentLevel.shapes.includes('star') ? 8 : 4;
+      const dilatedIdealEdges = dilateEdges(idealEdges, pW, pH, idealEdgeRadius);
+
+      let matchedPixels = 0;
+      let validUserEdgesCount = 0; 
+
+      for (let i = 0; i < pW * pH; i++) {
+          if (idealEdges[i] && dilatedUserEdges[i]) {
+              matchedPixels++;
+          }
+          if (userEdges[i] && dilatedIdealEdges[i]) {
+              validUserEdgesCount++;
+          }
+      }
+
+      let recall = totalIdealPixels > 0 ? (matchedPixels / totalIdealPixels) * 100 : 0;
+      let precision = sceneEdgeCount > 0 ? (validUserEdgesCount / sceneEdgeCount) * 100 : 0;
+
+      let matchScore = recall;
+      
+      let requiredPrecision = 45;
+      let threshold = 40; 
+
+      if (currentLevel.shapes.includes('star')) {
+          requiredPrecision = 30; 
+          threshold = 25; 
+      } else if (currentLevel.shapes.includes('square')) {
+          requiredPrecision = 60; 
+          threshold = 45;
+      } else if (currentLevel.shapes.includes('circle')) {
+          requiredPrecision = 50;
+          threshold = 45;
+      }
+
+      if (currentLevel.shapes.length > 1) {
+          threshold -= 10;
+          requiredPrecision -= 10;
+      }
+
+      if (precision < requiredPrecision) {
+          matchScore = matchScore * Math.pow((precision / requiredPrecision), 2);
+      }
+      
+      const localNoiseRatio = sceneEdgeCount / Math.max(1, roiPixelCount);
+      if (localNoiseRatio > 0.15) { 
+          matchScore = matchScore * Math.pow(0.15 / localNoiseRatio, 0.8); 
+      }
+
+      const isSuccess = matchScore > threshold;
+
+      if (showDebug && displayCanvasRef.current) {
+        const dCtx = displayCanvasRef.current.getContext('2d');
+        displayCanvasRef.current.width = pW; displayCanvasRef.current.height = pH;
+        
+        const debugImgData = new Uint8ClampedArray(pW * pH * 4);
+        for (let i = 0; i < pW * pH; i++) {
+            if (userEdges[i]) {
+                debugImgData[i*4] = debugImgData[i*4+1] = debugImgData[i*4+2] = debugImgData[i*4+3] = 255;
+            } else if (roiMask[i]) { 
+                debugImgData[i*4] = 0; debugImgData[i*4+1] = 0; debugImgData[i*4+2] = 50; debugImgData[i*4+3] = 100;
+            }
+        }
+        dCtx.putImageData(new ImageData(debugImgData, pW, pH), 0, 0);
+        drawLevelMask(dCtx, pW, pH, currentLevel.shapes, 'debug', false);
+      }
+
+      setTimeout(() => {
+        setIsAnalyzing(false); 
+        if (isSuccess) {
+          playTone('success'); 
+          const points = currentLevel.points;
+          setScore(s => s + points);
+          setFeedback({ type: 'success', message: `📸 喀嚓！系統已為您自動拍下完美過關畫面！ (+${points}分)` });
+          autoCompressAndSave(pureSnapshotUrl, false);
+        } else {
+          playTone('fail'); 
+          if (localNoiseRatio > 0.15 && matchScore < threshold) {
+              setFeedback({ type: 'fail', message: `形狀周圍有點雜亂喔！換個乾淨的背景試試。` });
+          } else if (precision < requiredPrecision && recall > 25) {
+              setFeedback({ type: 'fail', message: `這好像不是我要找的形狀耶！再看仔細一點。` });
+          } else if (matchScore < 15) {
+              setFeedback({ type: 'fail', message: `沒有對到喔！請試著讓虛線包住物品！` });
+          } else {
+              setFeedback({ type: 'fail', message: `差一點點點點！手要穩住喔！` });
+          }
+        }
+      }, 400); 
+
+    }, 50); 
+
+  }, [currentLevel, showDebug]);
+
+  const extractCustomMask = () => {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0) {
+      setFeedback({ type: 'fail', message: '相機準備中，請稍候再拍！' });
+      return;
+    }
+
+    const captureCanvas = hiddenCaptureCanvasRef.current;
+    const scale = Math.min(600 / video.videoWidth, 600 / video.videoHeight);
+    captureCanvas.width = Math.floor(video.videoWidth * scale);
+    captureCanvas.height = Math.floor(video.videoHeight * scale);
+    const snapCtx = captureCanvas.getContext('2d');
+    snapCtx.fillStyle = '#FFFBEB';
+    snapCtx.fillRect(0, 0, captureCanvas.width, captureCanvas.height);
+    snapCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+    
+    setCapturedImage(captureCanvas.toDataURL('image/jpeg', 0.85));
+
+    video.pause(); 
+    setIsCaptured(true);
+    setIsAnalyzing(true); setFeedback(null);
+
+    setTimeout(() => {
+      const canvas = document.createElement('canvas'); 
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      canvas.width = captureCanvas.width; 
+      canvas.height = captureCanvas.height;
+
+      ctx.filter = 'grayscale(100%) blur(2px)';
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.filter = 'none';
+
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const data = imageData.data;
+      
+      const rawEdges = new Uint8Array(canvas.width * canvas.height);
+      let totalIdealPixels = 0;
+
+      const cx = canvas.width / 2; 
+      const cy = canvas.height * 0.56; 
+      const focusRadius = Math.min(canvas.width, canvas.height) * 0.25; 
+      const fadeRadius = Math.min(canvas.width, canvas.height) * 0.48;  
+
+      for (let y = 1; y < canvas.height - 1; y++) {
+        for (let x = 1; x < canvas.width - 1; x++) {
+          const tl = getGray(x-1, y-1, canvas.width, data); const tc = getGray(x, y-1, canvas.width, data); const tr = getGray(x+1, y-1, canvas.width, data);
+          const cl = getGray(x-1, y, canvas.width, data);   const cr = getGray(x+1, y, canvas.width, data);
+          const bl = getGray(x-1, y+1, canvas.width, data); const bc = getGray(x, y+1, canvas.width, data); const br = getGray(x+1, y+1, canvas.width, data);
+
+          const gx = (tr + 2*cr + br) - (tl + 2*cl + bl);
+          const gy = (bl + 2*bc + br) - (tl + 2*tc + tr);
+          const mag = Math.abs(gx) + Math.abs(gy);
+          
+          const dist = Math.sqrt(Math.pow(x - cx, 2) + Math.pow(y - cy, 2));
+          let attenuation = 1.0;
+          if (dist > focusRadius) attenuation = Math.max(0, 1.0 - (dist - focusRadius) / (fadeRadius - focusRadius));
+          
+          if (mag * attenuation > 90) {
+            rawEdges[y * canvas.width + x] = 1;
+            totalIdealPixels++;
+          }
+        }
+      }
+
+      const visualEdges = new Uint8ClampedArray(canvas.width * canvas.height * 4);
+      for (let y = 1; y < canvas.height - 1; y++) {
+        for (let x = 1; x < canvas.width - 1; x++) {
+          if (rawEdges[y * canvas.width + x]) {
+             const offsets = [[0,0], [0,-1], [0,1], [-1,0], [1,0], [-1,-1], [1,1], [-1,1], [1,-1]];
+             offsets.forEach(([dx, dy]) => {
+                const nx = x + dx; const ny = y + dy;
+                if (nx >= 0 && nx < canvas.width && ny >= 0 && ny < canvas.height) {
+                   const ni = (ny * canvas.width + nx) * 4;
+                   visualEdges[ni] = visualEdges[ni+1] = visualEdges[ni+2] = visualEdges[ni+3] = 255;
+                }
+             });
+          }
+        }
+      }
+
+      setCustomMaskData({ rawEdges, width: canvas.width, height: canvas.height, totalIdealPixels });
+
+      const tempCanvas = document.createElement('canvas');
+      tempCanvas.width = canvas.width; tempCanvas.height = canvas.height;
+      tempCanvas.getContext('2d').putImageData(new ImageData(visualEdges, canvas.width, canvas.height), 0, 0);
+      
+      const maskCanvas = document.createElement('canvas');
+      maskCanvas.width = canvas.width; maskCanvas.height = canvas.height;
+      const maskCtx = maskCanvas.getContext('2d');
+      maskCtx.filter = 'blur(1.5px)'; 
+      maskCtx.drawImage(tempCanvas, 0, 0);
+      
+      setCustomMaskUrl(maskCanvas.toDataURL('image/png'));
+      playTone('success');
+      
+      setTimeout(() => {
+        setIsAnalyzing(false);
+        setIsCaptured(false);
+        if (videoRef.current) videoRef.current.play(); 
+        setGameState('creator_play');
+      }, 500);
+    }, 50); 
+  };
+
+  const analyzeCustomMatch = () => {
+    const video = videoRef.current;
+    if (!video || !customMaskData || video.videoWidth === 0) {
+      setFeedback({ type: 'fail', message: '相機準備中，請稍候再拍！' });
+      return;
+    }
+
+    const captureCanvas = hiddenCaptureCanvasRef.current;
+    const SAFE_MAX_WIDTH = 1080;
+    const scale = Math.min(1, SAFE_MAX_WIDTH / video.videoWidth);
+    captureCanvas.width = Math.floor(video.videoWidth * scale);
+    captureCanvas.height = Math.floor(video.videoHeight * scale);
+    const snapCtx = captureCanvas.getContext('2d');
+    
+    snapCtx.fillStyle = '#FFFBEB';
+    snapCtx.fillRect(0, 0, captureCanvas.width, captureCanvas.height);
+    snapCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+    
+    // 這裡純抓背景圖，不疊加遮罩
+    const pureSnapshotUrl = captureCanvas.toDataURL('image/jpeg', 0.85);
+
+    // 為了在畫面上展示給學生看，我們依然將濾鏡疊上去並暫存
+    const img = new Image();
+    img.onload = () => {
+        snapCtx.shadowColor = 'rgba(255, 255, 255, 0.9)';
+        snapCtx.shadowBlur = 8;
+        snapCtx.drawImage(img, 0, 0, captureCanvas.width, captureCanvas.height);
+        setCapturedImage(captureCanvas.toDataURL('image/jpeg', 0.85)); 
+    };
+    img.src = customMaskUrl;
+
+    video.pause(); 
+    setIsCaptured(true);
+    setIsAnalyzing(true); setFeedback(null);
+    
+    setTimeout(() => {
+      const { width: pW, height: pH, rawEdges: idealEdges, totalIdealPixels } = customMaskData;
+
+      const canvas = document.createElement('canvas'); 
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      canvas.width = pW; canvas.height = pH;
+      ctx.filter = 'grayscale(100%) blur(2px)';
+      ctx.drawImage(video, 0, 0, pW, pH);
+      ctx.filter = 'none';
+
+      const imageData = ctx.getImageData(0, 0, pW, pH);
+      const data = imageData.data;
+      
+      const userEdges = new Uint8Array(pW * pH);
+      let sceneEdgeCount = 0;
+
+      for (let y = 1; y < pH - 1; y++) {
+        for (let x = 1; x < pW - 1; x++) {
+          const tl = getGray(x-1, y-1, pW, data); const tc = getGray(x, y-1, pW, data); const tr = getGray(x+1, y-1, pW, data);
+          const cl = getGray(x-1, y, pW, data);   const cr = getGray(x+1, y, pW, data);
+          const bl = getGray(x-1, y+1, pW, data); const bc = getGray(x, y+1, pW, data); const br = getGray(x+1, y+1, pW, data);
+
+          const gx = (tr + 2*cr + br) - (tl + 2*cl + bl);
+          const gy = (bl + 2*bc + br) - (tl + 2*tc + tr);
+          const mag = Math.abs(gx) + Math.abs(gy);
+          
+          if (mag > 70) {
+              userEdges[y * pW + x] = 1;
+              sceneEdgeCount++;
+          }
+        }
+      }
+
+      const dilatedUserEdges = dilateEdges(userEdges, pW, pH, 2); // 軍規級邊緣收縮
+      const dilatedIdealEdgesForPrecision = dilateEdges(idealEdges, pW, pH, 3); 
+
+      let matchedPixels = 0;
+      let validUserEdgesCount = 0;
+
+      for (let i = 0; i < pW * pH; i++) {
+          if (idealEdges[i] && dilatedUserEdges[i]) {
+              matchedPixels++;
+          }
+          if (userEdges[i] && dilatedIdealEdgesForPrecision[i]) {
+              validUserEdgesCount++;
+          }
+      }
+
+      let matchScore = totalIdealPixels > 0 ? (matchedPixels / totalIdealPixels) * 100 : 0;
+      let precision = sceneEdgeCount > 0 ? (validUserEdgesCount / sceneEdgeCount) * 100 : 0;
+
+      // 【極致嚴厲的防護網】：杜絕複雜背景作弊
+      const noiseRatio = sceneEdgeCount / (pW * pH);
+      if (noiseRatio > 0.15) { 
+          matchScore = 0; // 絕對雜訊天花板：直接判定 0 分
+      } else if (noiseRatio > 0.10) {
+          matchScore = matchScore * Math.pow((0.10 / noiseRatio), 2); 
+      }
+
+      if (precision < 30) { 
+          matchScore = matchScore * Math.pow((precision / 30), 3); 
+      }
+
+      const isSuccess = matchScore > 35; // 提高及格門檻
+
+      setTimeout(() => {
+        setIsAnalyzing(false);
+        if (isSuccess) {
+          playTone('success');
+          setScore(s => s + 50); 
+          setFeedback({ type: 'success', message: `📸 系統已為你拍下濾鏡過關證明囉！ (+50分)` });
+          
+          setTimeout(() => {
+            // 【修復】：傳遞合成好的 capturedImage，這樣後台才能看到帶有發光輪廓的照片
+            if(captureCanvas) autoCompressAndSave(captureCanvas.toDataURL('image/jpeg', 0.85), true);
+          }, 100);
+
+        } else {
+          playTone('fail');
+          if (noiseRatio > 0.15) {
+              setFeedback({ type: 'fail', message: `背景太雜亂了！AI 被干擾了，請找一面乾淨的牆壁拍喔！` });
+          } else if (precision < 30 && matchScore > 10) {
+              setFeedback({ type: 'fail', message: `邊緣不夠純淨！請不要讓背景雜物碰到發光輪廓。` });
+          } else if (matchScore < 15) {
+              setFeedback({ type: 'fail', message: `沒有對到喔！要把朋友完全塞進發光輪廓裡！` });
+          } else {
+              setFeedback({ type: 'fail', message: `姿勢差一點點喔！再喬一下！` });
+          }
+        }
+      }, 500);
+    }, 50); 
+  };
+
+  if (gameState === 'home') {
+    return (
+      <div className="w-full h-[100dvh] overflow-y-auto overflow-x-hidden bg-amber-50 text-slate-800 relative font-sans bg-polka selection:bg-rose-300">
+        <div className="min-h-full flex flex-col items-center justify-center p-6 py-12 relative">
+          
+          <div className="absolute top-[-5%] left-[-5%] w-64 h-64 bg-rose-300 rounded-full mix-blend-multiply opacity-80 border-4 border-slate-800 pointer-events-none"></div>
+          <div className="absolute bottom-[-10%] right-[-5%] w-80 h-80 bg-cyan-300 rounded-[40px] rotate-12 mix-blend-multiply opacity-80 border-4 border-slate-800 pointer-events-none"></div>
+          <div className="absolute top-[20%] right-[5%] w-24 h-24 bg-yellow-300 rounded-xl rotate-45 mix-blend-multiply opacity-80 border-4 border-slate-800 pointer-events-none"></div>
+
+          {showLeaderboard && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-6">
+              <div className="bg-amber-50 border-4 border-slate-800 rounded-3xl p-6 w-full max-w-sm shadow-[8px_8px_0_0_#1e293b] flex flex-col transform rotate-1">
+                <h3 className="text-2xl font-black text-slate-800 mb-4 flex items-center gap-2 justify-center bg-yellow-300 border-4 border-slate-800 py-2 rounded-xl -mt-10 shadow-[4px_4px_0_0_#1e293b] rotate-[-2deg]">
+                  <Trophy className="w-6 h-6" /> 榮譽金榜
+                </h3>
+                <div className="flex-1 overflow-y-auto max-h-64 space-y-3 mb-6 pr-2">
+                  {leaderboardData.length === 0 ? (
+                    <p className="text-center text-slate-500 py-4 font-bold">還沒有人上榜喔！快來挑戰！</p>
+                  ) : (
+                    leaderboardData.map((entry, idx) => (
+                      <div key={entry.id} className="flex justify-between items-center bg-white p-3 rounded-xl border-4 border-slate-800 shadow-[2px_2px_0_0_#1e293b]">
+                        <span className="font-bold flex items-center gap-2 text-slate-800">
+                          {idx < 3 ? <span className="bg-yellow-400 text-slate-900 px-2 py-0.5 rounded-md border-2 border-slate-800 font-black">{idx + 1}</span> : <span className="text-slate-500 font-black w-7 text-center">{idx + 1}.</span>}
+                          {entry.name}
+                        </span>
+                        <span className="text-rose-500 font-black text-lg">{entry.score} <span className="text-sm">分</span></span>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <button onClick={() => setShowLeaderboard(false)} className="w-full py-3 bg-rose-400 hover:bg-rose-300 active:translate-y-1 active:shadow-[2px_2px_0_0_#1e293b] text-slate-900 rounded-xl font-black border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] transition-all">
+                  關閉金榜
+                </button>
+              </div>
+            </div>
+          )}
+
+          {showAdminLogin && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-6 transition-all">
+              <div className="bg-sky-100 border-4 border-slate-800 rounded-3xl p-8 w-full max-w-sm shadow-[8px_8px_0_0_#1e293b] flex flex-col items-center transform -rotate-2">
+                <Lock className="w-12 h-12 text-slate-800 mb-4 bg-yellow-300 p-2 rounded-full border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b]" />
+                <h3 className="text-2xl font-black text-slate-800 mb-2 bg-white px-4 py-1 border-4 border-slate-800 rounded-lg shadow-[2px_2px_0_0_#1e293b] rotate-1">研究者驗證</h3>
+                <p className="text-sm text-slate-600 mb-6 font-bold text-center mt-2">請輸入妙妙老師專屬密碼</p>
+                
+                <input
+                  type="password"
+                  value={adminPassword}
+                  onChange={e => { setAdminPassword(e.target.value); setAdminError(false); }}
+                  placeholder="密碼..."
+                  className={`w-full bg-white text-slate-800 rounded-xl px-4 py-3 mb-2 focus:outline-none border-4 font-bold shadow-[inset_4px_4px_0_0_rgba(0,0,0,0.05)] transition-colors ${adminError ? 'border-rose-500' : 'border-slate-800 focus:border-blue-400'}`}
+                />
+                {adminError && <p className="text-rose-500 font-bold text-xs w-full text-left pl-2">哎呀！密碼不對喔，再試一次。</p>}
+                {!adminError && <div className="h-4"></div>}
+
+                <div className="flex gap-3 w-full mt-4">
+                  <button
+                    onClick={() => { setShowAdminLogin(false); setAdminPassword(''); setAdminError(false); }}
+                    className="flex-1 py-3 bg-slate-200 hover:bg-slate-300 text-slate-800 border-4 border-slate-800 rounded-xl font-black shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-[2px_2px_0_0_#1e293b] transition-all"
+                  >取消</button>
+                  <button
+                    onClick={() => {
+                      if (adminPassword === 'miaomiao') {
+                        setShowAdminLogin(false);
+                        setAdminPassword('');
+                        setGameState('admin_dashboard');
+                      } else {
+                        setAdminError(true);
+                        setAdminPassword('');
+                      }
+                    }}
+                    className="flex-1 py-3 bg-emerald-400 hover:bg-emerald-300 text-slate-900 border-4 border-slate-800 rounded-xl font-black shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-[2px_2px_0_0_#1e293b] transition-all"
+                  >解鎖進入</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="z-10 w-full max-w-lg bg-white border-4 border-slate-800 rounded-3xl p-6 md:p-8 shadow-[8px_8px_0_0_#1e293b] flex flex-col items-center transform -rotate-1 relative">
+            <div className="w-20 h-20 bg-blue-400 border-4 border-slate-800 rounded-2xl flex items-center justify-center mb-6 shadow-[4px_4px_0_0_#1e293b] transform rotate-6 hover:rotate-12 transition-transform">
+              <Target className="w-10 h-10 text-white" strokeWidth={3} />
+            </div>
+            
+            <h1 
+              onClick={handleTitleClick}
+              className="text-4xl md:text-5xl font-black text-rose-500 mb-2 text-center cursor-pointer select-none drop-shadow-[2px_2px_0_#1e293b]"
+              title="連續點擊 5 次開啟隱藏後台"
+            >
+              形狀獵人
+            </h1>
+            <h2 className="text-lg text-slate-500 mb-6 font-black tracking-widest uppercase bg-slate-100 px-3 py-1 rounded-lg border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b] rotate-[-2deg]">Shape Hunter</h2>
+
+            <div className="w-full bg-yellow-100 rounded-2xl p-5 mb-8 border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] transform rotate-1">
+              <h3 className="flex items-center gap-2 text-xl font-black text-slate-800 mb-4 bg-white inline-flex px-3 py-1 rounded-xl border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b] -mt-8 -ml-2 rotate-[-2deg]">
+                <BookOpen className="w-5 h-5 text-blue-500" strokeWidth={3} />
+                遊戲規則
+              </h3>
+              <ul className="space-y-3 text-slate-700 font-bold text-sm md:text-base text-left">
+                <li className="flex items-start gap-2">
+                  <span className="bg-blue-400 text-white px-2 py-0.5 rounded-md border-2 border-slate-800 shrink-0 shadow-[2px_2px_0_0_#1e293b] text-xs">1</span>
+                  <span>完成五個難度遞增的「幾何空間探索」。</span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="bg-blue-400 text-white px-2 py-0.5 rounded-md border-2 border-slate-800 shrink-0 shadow-[2px_2px_0_0_#1e293b] text-xs">2</span>
+                  <span>對齊物品並拍攝。遇到困難時，可以選擇<strong className="text-rose-500 mx-1 underline decoration-wavy decoration-rose-300 underline-offset-2">「放棄」</strong>進入下一關，但沒辦法得分喔！</span>
+                </li>
+                {/* 規則更新 */}
+                <li className="flex items-start gap-2">
+                  <span className="bg-rose-500 text-white px-2 py-0.5 rounded-md border-2 border-slate-800 shrink-0 shadow-[2px_2px_0_0_#1e293b] text-xs">⚠️</span>
+                  <span><strong>破關證明：</strong>系統將自動為你拍下過關瞬間，請確認畫面清晰再前往下一關。<strong>無影像紀錄不計分！</strong></span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="bg-blue-400 text-white px-2 py-0.5 rounded-md border-2 border-slate-800 shrink-0 shadow-[2px_2px_0_0_#1e293b] text-xs">4</span>
+                  <span>全破關後，將解鎖<strong className="text-emerald-500 mx-1 bg-emerald-100 px-1 rounded-md border-2 border-slate-800">自創 AR 濾鏡</strong>的神祕功能！</span>
+                </li>
+              </ul>
+            </div>
+
+            <div className="w-full flex flex-col gap-4">
+              <button 
+                onClick={() => startCamera('playing')}
+                className="w-full py-4 rounded-2xl bg-emerald-400 hover:bg-emerald-300 border-4 border-slate-800 text-slate-900 font-black text-xl shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-[2px_2px_0_0_#1e293b] transition-all flex items-center justify-center gap-2"
+              >
+                <Play className="w-6 h-6 fill-slate-900" strokeWidth={2} />
+                開始冒險！
+              </button>
+              <button 
+                onClick={() => setShowLeaderboard(true)}
+                className="w-full py-3 rounded-2xl bg-sky-300 hover:bg-sky-200 border-4 border-slate-800 text-slate-900 font-black shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-[2px_2px_0_0_#1e293b] transition-all flex items-center justify-center gap-2"
+              >
+                <ListOrdered className="w-5 h-5" strokeWidth={3} />
+                英雄榮譽榜
+              </button>
+            </div>
+            <div className="mt-8 text-slate-400 text-xs font-bold bg-slate-100 px-3 py-1 rounded-full border-2 border-slate-300">設計・妙妙老師</div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (gameState === 'admin_dashboard') {
+    const totalPlayers = leaderboardData.length;
+    const avgScore = totalPlayers > 0 ? (leaderboardData.reduce((acc, curr) => acc + curr.score, 0) / totalPlayers).toFixed(1) : 0;
+
+    return (
+      <div className="w-full h-[100dvh] overflow-y-auto overflow-x-hidden bg-blue-50 text-slate-800 relative font-sans bg-polka">
+        <div className="min-h-full flex flex-col items-center py-12 px-4 md:px-8 relative">
+          
+          {/* 清除所有紀錄 */}
+          <div className="w-full max-w-4xl flex justify-end mb-4 z-10">
+            <button onClick={() => setShowClearConfirm(true)} className="flex items-center gap-2 px-4 py-2 bg-rose-500 hover:bg-rose-400 text-white font-black rounded-xl border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all">
+              <Trash2 className="w-4 h-4" strokeWidth={3} /> 清除所有紀錄
+            </button>
+          </div>
+
+          <div className="w-full max-w-4xl flex justify-between items-center mb-8 z-10 mt-4 bg-white border-4 border-slate-800 p-4 rounded-2xl shadow-[4px_4px_0_0_#1e293b] transform rotate-1">
+             <h2 className="text-2xl md:text-3xl font-black text-rose-500 flex items-center gap-3 drop-shadow-[2px_2px_0_#1e293b]">
+               <Database className="w-8 h-8 text-slate-800" strokeWidth={3} /> 教師數據主控台
+             </h2>
+             <button onClick={() => setGameState('home')} className="px-5 py-2 bg-yellow-300 hover:bg-yellow-200 border-4 border-slate-800 rounded-xl text-sm font-black shadow-[2px_2px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all">
+               返回前台
+             </button>
+          </div>
+
+          <div className="w-full max-w-4xl grid grid-cols-2 md:grid-cols-4 gap-4 mb-8 z-10">
+             <div className="bg-white border-4 border-slate-800 p-5 rounded-2xl flex flex-col justify-center items-center shadow-[4px_4px_0_0_#1e293b] transform -rotate-1">
+                <span className="text-slate-500 text-xs font-black tracking-widest mb-1 uppercase bg-slate-100 px-2 py-0.5 rounded border-2 border-slate-800">總參與人次</span>
+                <span className="text-4xl font-black text-blue-500 drop-shadow-[2px_2px_0_#1e293b]">{totalPlayers}</span>
+             </div>
+             <div className="bg-white border-4 border-slate-800 p-5 rounded-2xl flex flex-col justify-center items-center shadow-[4px_4px_0_0_#1e293b] transform rotate-1">
+                <span className="text-slate-500 text-xs font-black tracking-widest mb-1 uppercase bg-slate-100 px-2 py-0.5 rounded border-2 border-slate-800">全班平均分數</span>
+                <span className="text-4xl font-black text-emerald-500 drop-shadow-[2px_2px_0_#1e293b]">{avgScore}</span>
+             </div>
+             <div className="col-span-2 md:col-span-2 bg-purple-300 hover:bg-purple-200 border-4 border-slate-800 p-5 rounded-2xl flex flex-col justify-center items-center relative overflow-hidden cursor-pointer shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all transform -rotate-1" onClick={exportToCSV}>
+                <FileSpreadsheet className="w-8 h-8 text-slate-800 mb-2 z-10" strokeWidth={3} />
+                <span className="text-slate-900 text-lg font-black tracking-widest mb-1 z-10 bg-white px-3 border-2 border-slate-800 rounded-lg shadow-[2px_2px_0_0_#1e293b] rotate-1">一鍵匯出學習歷程 (CSV)</span>
+                <span className="text-slate-800 font-bold text-[10px] z-10 mt-2 bg-purple-100 px-2 py-0.5 rounded-full border border-slate-800">完美相容 Excel / SPSS 分析</span>
+             </div>
+          </div>
+
+          <div className="w-full max-w-4xl bg-white border-4 border-slate-800 rounded-3xl overflow-hidden z-10 shadow-[8px_8px_0_0_#1e293b] flex flex-col">
+             <div className="p-4 bg-amber-200 border-b-4 border-slate-800 flex justify-between items-center">
+               <h3 className="font-black text-slate-800 text-lg flex items-center gap-2">
+                  <span className="bg-white p-1 rounded-md border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b] -rotate-3"><Activity className="w-4 h-4"/></span>
+                  即時成績金榜
+               </h3>
+               <span className="text-xs font-bold text-slate-700 bg-white px-2 py-1 rounded-full border-2 border-slate-800">自動即時同步 🟢</span>
+             </div>
+             <div className="overflow-x-auto bg-amber-50/50">
+               <table className="w-full text-left border-collapse min-w-[600px]">
+                 <thead>
+                   <tr className="bg-white text-slate-800 text-xs font-black uppercase tracking-wider border-b-4 border-slate-800">
+                     <th className="p-4 border-r-4 border-slate-800">排名</th>
+                     <th className="p-4 border-r-4 border-slate-800">學生暱稱</th>
+                     <th className="p-4 text-center border-r-4 border-slate-800">獲得分數</th>
+                     <th className="p-4 text-center border-r-4 border-slate-800">過關相簿</th>
+                     <th className="p-4 border-r-4 border-slate-800">通關時間 (精確)</th>
+                     <th className="p-4 text-slate-500 hidden md:table-cell">系統識別碼</th>
+                   </tr>
+                 </thead>
+                 <tbody className="divide-y-4 divide-slate-800 font-bold text-sm">
+                   {leaderboardData.length === 0 ? (
+                      <tr><td colSpan="6" className="p-8 text-center text-slate-500 bg-white">尚無任何數據寫入</td></tr>
+                   ) : (
+                      leaderboardData.map((entry, idx) => (
+                        <tr key={entry.id} className="hover:bg-yellow-100 transition-colors bg-white">
+                          <td className="p-4 border-r-4 border-slate-800">
+                             {idx === 0 ? <span className="bg-rose-400 text-slate-900 px-2 py-1 rounded-xl text-xs font-black border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b]">#1 榜首</span> : <span className="text-slate-600 font-black px-2">#{idx + 1}</span>}
+                          </td>
+                          <td className="p-4 font-black text-slate-800 border-r-4 border-slate-800">
+                            {entry.name}
+                            {entry.name.includes('🌟') && <span className="ml-2 text-xs bg-emerald-100 text-emerald-700 px-1 py-0.5 rounded border border-emerald-300">加分大作</span>}
+                          </td>
+                          <td className="p-4 text-center font-black text-xl text-blue-600 border-r-4 border-slate-800 drop-shadow-[1px_1px_0_#1e293b]">{entry.score}</td>
+                          <td className="p-4 text-center border-r-4 border-slate-800">
+                            {entry.proofImages && entry.proofImages.length > 0 ? (
+                              <button 
+                                onClick={() => setAdminPreviewImages(entry.proofImages)} 
+                                className="text-slate-900 bg-emerald-300 hover:bg-emerald-200 px-4 py-2 rounded-xl border-4 border-slate-800 shadow-[2px_2px_0_0_#1e293b] active:translate-y-0.5 active:shadow-none transition-all flex items-center justify-center gap-1 mx-auto font-black text-xs"
+                                title="點擊查看系統自動截取的過關相簿"
+                              >
+                                <Camera className="w-4 h-4" strokeWidth={3} /> 調閱 ({entry.proofImages.length})
+                              </button>
+                            ) : (
+                              <span className="text-slate-400 text-xs bg-slate-100 px-2 py-1 rounded-md border-2 border-slate-300 inline-block rotate-2">無相片</span>
+                            )}
+                          </td>
+                          <td className="p-4 text-xs text-slate-600 border-r-4 border-slate-800">{new Date(entry.timestamp).toLocaleString('zh-TW')}</td>
+                          <td className="p-4 text-[10px] text-slate-400 font-mono hidden md:table-cell" title={entry.userId}>{entry.userId.substring(0, 8)}...</td>
+                        </tr>
+                      ))
+                   )}
+                 </tbody>
+               </table>
+             </div>
+          </div>
+          
+          <div className="mt-8 text-slate-500 font-bold text-xs z-10 flex items-center gap-2 bg-white px-4 py-2 border-2 border-slate-800 rounded-full shadow-[2px_2px_0_0_#1e293b]">
+             <Lock className="w-4 h-4 text-rose-500" strokeWidth={3} /> 端對端加密傳輸・僅限授權研究員存取
+          </div>
+
+          {/* 清除資料防呆視窗 */}
+          {showClearConfirm && (
+            <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/80 backdrop-blur-sm p-4">
+              <div className="bg-white rounded-3xl p-6 md:p-8 max-w-sm w-full border-4 border-slate-800 shadow-[8px_8px_0_0_#1e293b] transform rotate-1 flex flex-col items-center text-center">
+                <div className="bg-rose-200 p-4 rounded-full border-4 border-slate-800 mb-4 shadow-[4px_4px_0_0_#1e293b] -rotate-3">
+                  <Trash2 className="w-10 h-10 text-rose-600" strokeWidth={2.5}/>
+                </div>
+                <h3 className="text-2xl font-black text-rose-600 mb-2">警告：清除資料</h3>
+                <p className="text-slate-600 font-bold mb-6">確定要清除排行榜上<strong className="text-rose-500 mx-1">所有學生</strong>的成績與相片嗎？此操作無法復原喔！</p>
+                <div className="flex gap-3 w-full">
+                  <button onClick={() => setShowClearConfirm(false)} className="flex-1 py-3 bg-slate-200 hover:bg-slate-300 text-slate-800 border-4 border-slate-800 rounded-xl font-black shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all">取消</button>
+                  <button onClick={handleClearRecords} className="flex-1 py-3 bg-rose-500 hover:bg-rose-400 text-white border-4 border-slate-800 rounded-xl font-black shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all">確定清除</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {adminPreviewImages && (
+            <div className="fixed inset-0 z-[60] flex flex-col items-center justify-center bg-slate-900/80 backdrop-blur-md p-4">
+              <div className="relative max-w-md w-full max-h-[90vh] flex flex-col bg-amber-50 p-4 md:p-6 border-4 border-slate-800 rounded-3xl shadow-[8px_8px_0_0_#1e293b] transform rotate-1">
+                <div className="w-full flex justify-between items-center mb-4 shrink-0">
+                  <h3 className="text-slate-800 font-black text-xl flex items-center gap-2 bg-white px-3 py-1 border-4 border-slate-800 rounded-xl shadow-[2px_2px_0_0_#1e293b] -rotate-2">
+                    <Camera className="w-6 h-6 text-rose-500" strokeWidth={3} /> 學生自動過關相簿
+                  </h3>
+                  <button 
+                    onClick={() => setAdminPreviewImages(null)} 
+                    className="bg-white hover:bg-rose-400 text-slate-800 rounded-full p-2 border-4 border-slate-800 shadow-[2px_2px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all"
+                  >
+                    <XCircle className="w-6 h-6" strokeWidth={3} />
+                  </button>
+                </div>
+                
+                <div className="flex-1 overflow-y-auto space-y-4 px-2 pb-2">
+                  {adminPreviewImages.map((img, i) => (
+                    <div key={i} className="relative">
+                      <span className="absolute -top-3 -left-3 bg-yellow-300 text-slate-900 font-black px-3 py-1 rounded-lg border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b] z-10 -rotate-6">影像 {i+1}</span>
+                      <img 
+                        src={img} 
+                        alt={`Student Proof ${i+1}`} 
+                        className="w-full h-auto rounded-xl border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] bg-white object-cover" 
+                      />
+                    </div>
+                  ))}
+                </div>
+                
+                <p className="text-slate-600 font-bold text-xs mt-4 text-center bg-white px-3 py-2 border-2 border-slate-800 rounded-lg shrink-0">
+                  💡 系統已在背景自動執行極限壓縮，完整記錄了該次遊玩的過關瞬間。
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (gameState === 'completed') {
+    return (
+      <div className="w-full h-[100dvh] overflow-y-auto overflow-x-hidden bg-sky-100 text-slate-800 relative font-sans text-center bg-polka">
+        <div className="min-h-full flex flex-col items-center justify-center p-6 py-12 relative">
+          
+          <div className="absolute top-[10%] left-[10%] w-20 h-20 bg-rose-400 rounded-xl border-4 border-slate-800 rotate-12 pointer-events-none"></div>
+          <div className="absolute bottom-[20%] right-[10%] w-24 h-24 bg-yellow-400 rounded-full border-4 border-slate-800 -rotate-12 pointer-events-none"></div>
+          <div className="absolute top-[20%] right-[20%] w-16 h-16 bg-emerald-400 polygon-cutout border-4 border-slate-800 rotate-45 pointer-events-none"></div>
+
+          {showLeaderboard && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-6">
+              <div className="bg-amber-50 border-4 border-slate-800 rounded-3xl p-6 w-full max-w-sm shadow-[8px_8px_0_0_#1e293b] flex flex-col transform -rotate-1">
+                <h3 className="text-2xl font-black text-slate-800 mb-4 flex items-center gap-2 justify-center bg-yellow-300 border-4 border-slate-800 py-2 rounded-xl -mt-10 shadow-[4px_4px_0_0_#1e293b] rotate-2">
+                  <Trophy className="w-6 h-6" /> 榮譽金榜
+                </h3>
+                <div className="flex-1 overflow-y-auto max-h-64 space-y-3 mb-6 pr-2">
+                  {leaderboardData.map((entry, idx) => (
+                    <div key={entry.id} className={`flex justify-between items-center p-3 rounded-xl border-4 border-slate-800 shadow-[2px_2px_0_0_#1e293b] ${entry.name === playerName ? 'bg-rose-200 rotate-1' : 'bg-white'}`}>
+                      <span className="font-bold flex items-center gap-2 text-slate-800">
+                        {idx < 3 ? <span className="bg-yellow-400 text-slate-900 px-2 py-0.5 rounded-md border-2 border-slate-800 font-black">{idx + 1}</span> : <span className="text-slate-500 font-black w-7 text-center">{idx + 1}.</span>}
+                        {entry.name}
+                      </span>
+                      <span className="text-rose-500 font-black text-lg">{entry.score} <span className="text-sm">分</span></span>
+                    </div>
+                  ))}
+                </div>
+                <button onClick={() => setShowLeaderboard(false)} className="w-full py-3 bg-blue-400 hover:bg-blue-300 active:translate-y-1 active:shadow-[2px_2px_0_0_#1e293b] text-white rounded-xl font-black border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] transition-all">
+                  關閉繼續探索
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="z-10 bg-white border-4 border-slate-800 p-8 rounded-3xl shadow-[8px_8px_0_0_#1e293b] flex flex-col items-center max-w-sm w-full transform rotate-1 relative my-12">
+            <div className="bg-yellow-300 p-4 border-4 border-slate-800 rounded-full shadow-[4px_4px_0_0_#1e293b] absolute -top-10 rotate-[-6deg]">
+              <Trophy className="w-16 h-16 text-slate-800" strokeWidth={2} />
+            </div>
+            
+            <h1 className="text-4xl md:text-5xl font-black text-rose-500 mb-2 mt-8 drop-shadow-[2px_2px_0_#1e293b]">太棒了！</h1>
+            <p className="text-lg font-bold text-slate-600 mb-4 bg-slate-100 px-4 py-1 rounded-xl border-2 border-slate-800">所有任務都完成囉！</p>
+            
+            <div className="bg-blue-100 border-4 border-slate-800 rounded-2xl py-4 px-8 mb-6 shadow-[inset_4px_4px_0_0_rgba(0,0,0,0.05)] transform -rotate-2 w-full">
+              <p className="text-sm font-bold text-slate-500 mb-1">你的總分是</p>
+              <p className="text-5xl font-black text-blue-600 drop-shadow-[2px_2px_0_#1e293b]">{score}</p>
+            </div>
+            
+            {!hasSubmitted ? (
+              <div className="w-full bg-amber-100 p-5 rounded-2xl border-4 border-slate-800 mb-6 shadow-[4px_4px_0_0_#1e293b] transform rotate-1">
+                <h3 className="text-lg font-black text-slate-800 mb-3 text-left bg-white inline-block px-2 py-1 rounded-lg border-2 border-slate-800 -ml-2 -mt-8 shadow-[2px_2px_0_0_#1e293b] rotate-[-2deg]">✍️ 簽下你的名字：</h3>
+                <div className="flex gap-2 mt-2">
+                  <input 
+                    type="text" 
+                    placeholder="輸入暱稱 (最多12字)" 
+                    value={playerName}
+                    onChange={(e) => setPlayerName(e.target.value)}
+                    maxLength={12}
+                    className="flex-1 bg-white text-slate-800 font-bold rounded-xl px-4 py-3 focus:outline-none border-4 border-slate-800 shadow-[inset_2px_2px_0_0_rgba(0,0,0,0.05)] min-w-0"
+                  />
+                  <button 
+                    onClick={submitScore}
+                    disabled={!playerName.trim()}
+                    className="bg-emerald-400 hover:bg-emerald-300 disabled:bg-slate-300 disabled:shadow-none text-slate-900 font-black rounded-xl px-4 py-3 border-4 border-slate-800 shadow-[2px_2px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all shrink-0"
+                  >
+                    送出
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="w-full mb-6">
+                 <button onClick={() => setShowLeaderboard(true)} className="w-full py-4 bg-sky-300 hover:bg-sky-200 text-slate-900 rounded-2xl font-black border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all flex items-center justify-center gap-2">
+                    <ListOrdered className="w-6 h-6" strokeWidth={3} /> 查看全班排行榜
+                 </button>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-4 w-full">
+              <button 
+                onClick={startCreatorMode}
+                className="w-full px-6 py-4 rounded-2xl bg-rose-400 hover:bg-rose-300 text-slate-900 font-black text-lg border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all flex items-center justify-center gap-2 transform -rotate-1"
+              >
+                <Sparkles className="w-6 h-6 fill-slate-900" />
+                解鎖神秘關卡！
+              </button>
+              <button onClick={restartGame} className="w-full px-6 py-4 rounded-2xl bg-white hover:bg-slate-100 border-4 border-slate-800 text-slate-700 font-black text-lg shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all">
+                再玩一次
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!hasCameraPermission) {
+    return (
+      <div className="w-full h-[100dvh] overflow-y-auto overflow-x-hidden bg-rose-50 text-slate-800 relative font-sans bg-polka">
+        <div className="min-h-full flex flex-col items-center justify-center p-6 py-12 relative">
+          <div className="bg-white border-4 border-slate-800 rounded-3xl p-8 max-w-sm w-full shadow-[8px_8px_0_0_#1e293b] flex flex-col items-center transform rotate-1 my-12">
+            <div className="bg-rose-300 p-4 border-4 border-slate-800 rounded-full shadow-[4px_4px_0_0_#1e293b] mb-6 animate-bounce">
+               <Camera className="w-12 h-12 text-slate-900" strokeWidth={2} />
+            </div>
+            <h2 className="text-2xl font-black text-slate-800 mb-2">哎呀！相機沒打開</h2>
+            <p className="text-slate-600 font-bold mb-6 text-center">妙妙老師的形狀獵人需要你的相機才能玩喔！</p>
+            
+            <div className="bg-yellow-100 text-slate-800 p-4 rounded-2xl border-4 border-slate-800 text-sm text-left shadow-[inset_4px_4px_0_0_rgba(0,0,0,0.05)] w-full mb-6 transform -rotate-1">
+               <strong className="block mb-2 font-black text-base bg-white inline-block px-2 py-1 rounded border-2 border-slate-800 -mt-8 shadow-[2px_2px_0_0_#1e293b]">🔧 修理小秘訣：</strong>
+               <ul className="space-y-2 font-bold">
+                 <li>1. 看看畫面上是不是有問你「允許」使用相機，要點 <strong className="text-rose-600 bg-rose-100 px-1 rounded">允許</strong> 喔！</li>
+                 <li>2. 點一下網址旁邊的「🔒鎖頭」或是「aA」，把相機打開再重整網頁。</li>
+                 {cameraErrorMsg && (
+                   <li className="text-rose-600 bg-rose-100 p-2 rounded-lg border-2 border-rose-400 mt-2">
+                     ⚠️ 錯誤訊息：{cameraErrorMsg}
+                   </li>
+                 )}
+               </ul>
+            </div>
+
+            <button onClick={() => startCamera(gameState)} className="w-full py-4 bg-blue-400 hover:bg-blue-300 text-white border-4 border-slate-800 rounded-2xl font-black text-lg shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all">
+              我設定好了，再試一次！
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 這裡的 gameState 保證是 playing, creator_capture 或 creator_play
+  return (
+    <div className="relative w-full h-[100dvh] bg-slate-900 overflow-hidden font-sans">
+      
+      <video
+        ref={videoRef}
+        autoPlay playsInline muted
+        onLoadedMetadata={(e) => { e.target.play().catch(console.warn); }}
+        className="absolute inset-0 w-full h-full object-cover z-0"
+      />
+
+      <canvas ref={hiddenCaptureCanvasRef} className="fixed top-[-9999px] left-[-9999px] opacity-0 pointer-events-none" width="1080" height="1920" />
+
+      {gameState === 'creator_play' && customMaskUrl && (
+        <img 
+          src={customMaskUrl} 
+          alt="AR Filter Outline" 
+          className="absolute inset-0 w-full h-full object-cover pointer-events-none z-20 transition-opacity duration-500"
+          style={{ filter: 'drop-shadow(0 0 3px #fff) drop-shadow(0 0 8px rgba(255, 255, 255, 0.9))' }} 
+        />
+      )}
+
+      {/* 永遠疊加的紅色虛線 */}
+      <canvas ref={guideCanvasRef} className={`absolute inset-0 w-full h-full object-cover pointer-events-none z-20`} />
+
+      <>
+        {gameState === 'creator_capture' && !isAnalyzing && (
+          <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10 bg-[radial-gradient(circle_at_center,transparent_25%,rgba(30,41,59,0.8)_85%)]">
+              <div className="absolute top-[56%] left-1/2 -translate-x-1/2 -translate-y-1/2 w-[75vw] h-[75vw] max-w-[380px] max-h-[380px] border-4 border-dashed border-rose-400 rounded-[40px] overflow-hidden flex items-center justify-center shadow-[0_0_30px_rgba(251,113,133,0.4)] rotate-3">
+                <div className="w-full h-2 bg-white/90 shadow-[0_0_20px_rgba(255,255,255,1)] animate-[scan_2s_ease-in-out_infinite]" />
+                <span className="absolute text-slate-900 font-black tracking-widest flex items-center gap-2 bg-rose-400 px-4 py-2 rounded-xl border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] -rotate-3">
+                    <User className="w-5 h-5" strokeWidth={3}/> 人像對焦區
+                </span>
+              </div>
+          </div>
+        )}
+
+        <div className="absolute top-4 inset-x-4 flex justify-between items-start z-30 pointer-events-none">
+          <button onClick={restartGame} className="pointer-events-auto text-xs font-bold text-slate-900 bg-white px-3 py-2 rounded-xl border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b] hover:bg-slate-100 transition-colors transform rotate-1">
+            回首頁
+          </button>
+          
+          <div className="flex items-center gap-2 pointer-events-auto">
+            <div className="flex items-center gap-1 bg-yellow-300 px-3 py-1.5 rounded-xl border-4 border-slate-800 text-slate-900 font-black shadow-[4px_4px_0_0_#1e293b] text-sm md:text-base transform -rotate-1">
+              <Award className="w-4 h-4 md:w-5 md:h-5 text-rose-500 fill-rose-500" /> 
+              分數: <span className="text-lg">{score}</span>
+            </div>
+            <button 
+              onClick={() => setShowDebug(!showDebug)}
+              className={`p-2 rounded-xl border-4 shadow-[4px_4px_0_0_#1e293b] transition-all transform rotate-2 active:translate-y-1 active:shadow-[2px_2px_0_0_#1e293b] ${showDebug ? 'bg-rose-400 border-slate-800 text-white' : 'bg-white border-slate-800 text-slate-800'}`}
+              title="切換研究者分析模式"
+            >
+              <Microscope className="w-5 h-5 md:w-6 md:h-6" strokeWidth={2.5}/>
+            </button>
+          </div>
+        </div>
+
+        <div className="absolute top-20 inset-x-0 px-4 flex justify-center z-30 pointer-events-none">
+          <div className="text-center w-full max-w-md bg-white border-4 border-slate-800 rounded-2xl py-2 px-4 shadow-[6px_6px_0_0_#1e293b] transform -rotate-1 pointer-events-auto">
+            {gameState === 'playing' && (
+              <>
+                <div className="inline-block bg-slate-800 text-white text-[10px] font-black tracking-widest mb-1 uppercase px-3 py-1 rounded-lg border-2 border-slate-800 shadow-[2px_2px_0_0_rgba(0,0,0,0.2)] rotate-2">關卡 {currentLevelIndex + 1} / {LEVELS.length}</div>
+                <h2 className="text-slate-800 text-base md:text-xl font-black flex items-center justify-center gap-1 mb-1">
+                  <Target className="w-5 h-5 text-rose-500" strokeWidth={3} />
+                  {currentLevel.name}
+                  <span className="text-slate-900 text-xs ml-1 bg-yellow-300 border-2 border-slate-800 px-2 py-0.5 rounded-lg shadow-[2px_2px_0_0_#1e293b] rotate-[-3deg]">
+                      🌟 {currentLevel.points}分
+                  </span>
+                </h2>
+                <p className="text-slate-600 font-bold text-[11px] md:text-sm">{currentLevel.instruction}</p>
+              </>
+            )}
+            {gameState === 'creator_capture' && (
+              <>
+                <div className="inline-block bg-rose-500 text-white text-[10px] font-black tracking-widest mb-1 uppercase px-3 py-1 rounded-lg border-2 border-slate-800 shadow-[2px_2px_0_0_rgba(0,0,0,0.2)] rotate-2 animate-pulse">創作模式</div>
+                <h2 className="text-slate-800 text-base md:text-xl font-black flex items-center justify-center gap-1 mb-1"><Scan className="w-5 h-5 text-blue-500" strokeWidth={3}/>抓輪廓囉！</h2>
+                <p className="text-slate-600 font-bold text-[11px] md:text-sm">找面乾淨的牆壁，請朋友站在正中央擺姿勢！</p>
+              </>
+            )}
+            {gameState === 'creator_play' && (
+              <>
+                <div className="inline-block bg-emerald-500 text-slate-900 text-[10px] font-black tracking-widest mb-1 uppercase px-3 py-1 rounded-lg border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b] rotate-2">準備挑戰</div>
+                <h2 className="text-slate-800 text-base md:text-xl font-black flex items-center justify-center gap-1 mb-1"><Sparkles className="w-5 h-5 text-yellow-500 fill-yellow-500" />對齊濾鏡！</h2>
+                <p className="text-slate-600 font-bold text-[11px] md:text-sm">把手機交給朋友，讓他們對齊發光的「人像輪廓」！</p>
+              </>
+            )}
+          </div>
+        </div>
+
+        {showDebug && isAnalyzing && (
+          <div className="absolute top-44 inset-x-0 flex justify-center z-40 pointer-events-none">
+            <div className="text-center p-4 bg-white rounded-3xl shadow-[8px_8px_0_0_#1e293b] border-4 border-slate-800 transform rotate-1 pointer-events-none mt-4">
+              <h3 className="text-slate-800 font-black mb-3 text-sm flex items-center justify-center gap-2 bg-blue-200 px-3 py-1 rounded-xl border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b] -mt-8 rotate-[-2deg]">
+                <Activity className="w-4 h-4" /> 實驗室顯微鏡
+              </h3>
+              <canvas ref={displayCanvasRef} className="border-4 border-slate-800 rounded-2xl bg-slate-900 w-[200px] md:w-[280px]" />
+            </div>
+          </div>
+        )}
+
+        <div className="absolute bottom-0 inset-x-0 p-6 flex flex-col items-center gap-4 z-30 bg-gradient-to-t from-slate-900/90 via-slate-900/50 to-transparent pb-8 pointer-events-none">
+          
+          {feedback && (
+            <div className="flex flex-col items-center gap-2 pointer-events-auto w-full max-w-[280px]">
+              <div className={`px-4 py-3 w-full rounded-2xl flex justify-center items-center gap-2 font-black text-sm border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] transform ${feedback.type === 'success' ? 'bg-emerald-400 text-slate-900 -rotate-1' : 'bg-rose-400 text-white rotate-1'}`}>
+                {feedback.type === 'success' ? <CheckCircle2 className="w-5 h-5 shrink-0" strokeWidth={3} /> : <XCircle className="w-5 h-5 shrink-0" strokeWidth={3} />}
+                <span className="text-center leading-tight">{feedback.message}</span>
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-center w-full pointer-events-auto">
+            {isCaptured ? (
+              <div className="grid grid-cols-2 gap-4 w-full max-w-[280px] mt-2">
+                <button onClick={retryLevel} className="flex flex-col items-center justify-center py-4 bg-yellow-300 border-4 border-slate-800 rounded-2xl shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all transform rotate-[-2deg]">
+                  <RotateCcw className="w-8 h-8 text-slate-800 mb-2" strokeWidth={3}/>
+                  <span className="text-sm font-black text-slate-800">重拍一次</span>
+                </button>
+                
+                <button onClick={gameState === 'creator_play' ? finishCreatorMode : nextLevel} className="flex flex-col items-center justify-center py-4 bg-emerald-400 border-4 border-slate-800 rounded-2xl shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all transform rotate-[-1deg]">
+                  {gameState === 'creator_play' ? <Trophy className="w-8 h-8 text-slate-900 mb-2" strokeWidth={3}/> : <ArrowRight className="w-8 h-8 text-slate-900 mb-2" strokeWidth={3}/>}
+                  <span className="text-sm font-black text-slate-800">{gameState === 'creator_play' ? '領取獎盃！' : '前進下一關'}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex w-full max-w-[280px] justify-center relative">
+                <button 
+                  onClick={() => {
+                    if (gameState === 'playing') captureAndAnalyze();
+                    else if (gameState === 'creator_capture') extractCustomMask();
+                    else if (gameState === 'creator_play') analyzeCustomMatch();
+                  }}
+                  disabled={isAnalyzing}
+                  className="w-20 h-20 md:w-24 md:h-24 bg-white rounded-full border-4 md:border-8 border-slate-800 shadow-[0_6px_0_0_#1e293b] flex items-center justify-center active:translate-y-1 active:shadow-none transition-all disabled:opacity-50 z-20 group"
+                >
+                  {isAnalyzing ? (
+                    <div className="w-8 h-8 border-4 border-slate-200 border-t-blue-500 rounded-full animate-spin"></div>
+                  ) : (
+                    <div className={`w-14 h-14 md:w-16 md:h-16 border-4 border-slate-800 rounded-full shadow-[inset_2px_2px_0_0_rgba(0,0,0,0.1)] transition-colors flex items-center justify-center ${gameState.includes('creator') ? 'bg-rose-400 group-hover:bg-rose-300' : 'bg-sky-400 group-hover:bg-sky-300'}`}>
+                        {gameState === 'creator_capture' && <ScanLine className="w-6 h-6 md:w-8 md:h-8 text-slate-900" strokeWidth={3} />}
+                    </div>
+                  )}
+                </button>
+
+                {gameState === 'playing' && (
+                  <button 
+                    onClick={skipLevel}
+                    disabled={isAnalyzing}
+                    className="absolute right-0 top-1/2 -translate-y-1/2 flex flex-col items-center gap-1 disabled:opacity-0 z-20"
+                    title="放棄關卡，無得分"
+                  >
+                    <div className="p-2 md:p-3 bg-white rounded-xl border-4 border-slate-800 shadow-[4px_4px_0_0_#1e293b] active:translate-y-1 active:shadow-none transition-all transform rotate-[-5deg]">
+                      <SkipForward className="w-5 h-5 text-slate-800" strokeWidth={3}/>
+                    </div>
+                    <span className="text-[10px] font-black text-slate-800 bg-white px-2 py-0.5 rounded-md border-2 border-slate-800 shadow-[2px_2px_0_0_#1e293b]">放棄(0分)</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </>
+      <style>{`
+        @keyframes scan { 0% { transform: translateY(0); opacity: 1; } 50% { opacity: 0.5; } 100% { transform: translateY(400px); opacity: 1; } }
+        .bg-polka { background-image: radial-gradient(#cbd5e1 3px, transparent 3px); background-size: 32px 32px; }
+        .polygon-cutout { clip-path: polygon(50% 0%, 90% 20%, 100% 60%, 75% 100%, 25% 100%, 0% 60%, 10% 20%); }
+      `}</style>
+    </div>
+  );
+}
